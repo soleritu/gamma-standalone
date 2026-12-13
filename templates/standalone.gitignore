@@ -1,0 +1,20 @@
+# Track only text the game reads as code/config; skip big assets, saves, logs, caches.
+*
+!*/
+!*.script
+!*.ltx
+!*.xml
+!*.lua
+!fsgame.ltx
+!commandline.txt
+!AGENTS.md
+!CLAUDE.md
+!README.md
+!.gitignore
+appdata/
+
+# GAMMA updater: its own clone, cache, backups and reports
+_updater/
+
+# optional variant sets: copies of downloadable mods, kept out of git
+_personal/
