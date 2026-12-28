@@ -28,8 +28,8 @@ reads GAMMA's GitHub history and applies the changes file by file:
 - Files you edited get a three-way merge of your change and GAMMA's.
 - If a merge conflicts, your version stays and GAMMA's is saved next to it in `_updater\conflicts\`.
 
-It also follows GAMMA's mod list (installing mods GAMMA adds, removing ones it drops), installs
-ModDB-hosted mods, and checks the game log for new script errors.
+It also follows GAMMA's mod list (installing mods GAMMA adds, removing ones it drops, keeping its
+order), installs ModDB-hosted mods, and checks the game log for new script errors.
 
 Because the standalone is a git repository, nothing is a one-way trip:
 
@@ -93,7 +93,8 @@ Close the game first.
 
 ### ModDB mods
 
-Some GAMMA mods are hosted on ModDB rather than GitHub. When an update adds one, it appears under
+Some GAMMA mods are hosted on ModDB rather than GitHub. When an update adds one, changes how it's
+installed, or a mod you got through the app has a newer file on ModDB, it appears under
 **ModDB mods waiting**. Press **Download and install**. The app downloads it from ModDB the same way
 GAMMA's launcher does, verifies the MD5 checksum, and installs the same parts GAMMA's installer would.
 
@@ -193,6 +194,7 @@ supported; use `git revert`.
 | `auto_commit` | files the game rewrites itself, committed before each update | `gamedata/configs/axr_options.ltx` |
 | `junk_dir` | where files of mods GAMMA removes are moved | `_updater/removed` |
 | `known_log_errors` | log lines `check-log` should ignore | none |
+| `keep_mods` | mods to keep when GAMMA drops them from its list (names as in `_updater\modlist.txt`) | none |
 | `keep_backups` | number of update backups to keep (`0` = all) | `10` |
 
 ## Folder layout

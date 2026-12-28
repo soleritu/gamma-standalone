@@ -25,9 +25,10 @@ How it decides, per file GAMMA changed between the last applied commit (state.js
       known_log_errors: parts of log lines that check-log should not report
 Nothing is deleted or overwritten without a backup in _updater/backup/<target>/.
 """
-import datetime, hashlib, json, os, shutil, subprocess, tempfile, time, urllib.error, urllib.parse, urllib.request
+import bisect, datetime, hashlib, json, os, re, shutil, subprocess, tempfile, time, urllib.error, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
+from tools import download as D
 from tools.common import Fail, copy_file, howto, lp, remove_file, require_game_closed, rmtree, write_bytes, write_text
 
 BS = chr(92)
@@ -59,6 +60,7 @@ DEFAULT_CONFIG = {
     "auto_commit": ["gamedata/configs/axr_options.ltx"],
     "junk_dir": "_updater/removed",
     "known_log_errors": [],
+    "keep_mods": [],
     "keep_backups": 10,
 }
 KEEP_REPORTS = 60
@@ -81,6 +83,66 @@ def write_pending(d):
     write_text(pending_path(), json.dumps(d, indent=2))
 
 
+def read_moddb_files():
+    """What each ModDB install shipped: {mod: {"md5": archive md5, "files": [lowercase paths]}}."""
+    try:
+        with open(os.path.join(UPD, "moddb_files.json"), encoding="utf-8") as f:
+            d = json.load(f)
+        return {k: v for k, v in d.items() if isinstance(v, dict)} if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_moddb_files(d):
+    write_text(os.path.join(UPD, "moddb_files.json"), json.dumps(d, indent=1))
+
+
+TOOL_COMMITS = ("Baseline", "Rebuild from MO2", "GAMMA update ", "Install ")
+
+
+def user_edits():
+    """Files whose last commit isn't one of this tool's: {lowercase path: (path, tool commit before it or None)}."""
+    log = git("log", "--format=%x01%H%x02%s", "--name-only", "-z", cwd=ROOT).stdout.decode("utf-8", "replace")
+    out, done = {}, set()
+    entries = log.split("\x01")[1:]
+    for i, e in enumerate(entries):
+        head, _, names = e.partition("\0")
+        sha, _, subject = head.partition("\x02")
+        tool = subject.startswith(TOOL_COMMITS) or i == len(entries) - 1
+        for n in names.split("\0"):
+            n = n.strip("\n")
+            k = n.lower()
+            if not n or k in done:
+                continue
+            if tool:
+                done.add(k)
+                if k in out:
+                    out[k] = (out[k][0], sha)
+            else:
+                out.setdefault(k, (n, None))
+    return out
+
+
+def edit_base(edits, rel):
+    """(True, the version before the user's edits or None) for a file the user changed, else (False, None)."""
+    e = edits.get(rel.replace(BS, "/").lower())
+    if not e:
+        return False, None
+    if not e[1]:
+        return True, None
+    r = git("show", "%s:%s" % (e[1], e[0]), cwd=ROOT, check=False)
+    if r.returncode:
+        return True, None
+    try:
+        with open(lp(os.path.join(ROOT, rel)), "rb") as f:
+            now = f.read()
+    except OSError:
+        return False, None
+    if now.replace(b"\r\n", b"\n") == r.stdout.replace(b"\r\n", b"\n"):
+        return False, None  # changed and changed back
+    return True, r.stdout
+
+
 def load_config():
     """<standalone>/_updater/config.json, written with the defaults when missing."""
     p = os.path.join(UPD, "config.json")
@@ -98,7 +160,7 @@ def load_config():
     else:
         os.makedirs(UPD, exist_ok=True)
         write_text(p, json.dumps(cfg, indent=2))
-    for k in ("keep_settings", "auto_commit", "known_log_errors"):
+    for k in ("keep_settings", "auto_commit", "known_log_errors", "keep_mods"):
         if not isinstance(cfg.get(k), list):
             raise Fail("In %s, %s must be a list, like [\"a\", \"b\"]." % (p, k))
     return cfg
@@ -296,10 +358,78 @@ def merge_modlist(ours, old_up, new_up, report):
                 report["modlist"].append("new mod %s%s" % (s, n))
                 if s == "+":
                     report["_on"].append(n)
-    for n in old_s:
-        if n not in new_names and n in ours_s:
-            report["modlist"].append("removed from GAMMA's list (still in yours): " + n)
     return ours
+
+
+def follow_list(ours, old_up, new_up, keep, report):
+    """Mods GAMMA dropped from its list are turned off (its installer does the same); mods it moved are moved.
+
+    Returns the names that moved.
+    """
+    old_names, new_names = list(dict.fromkeys(n for _, n in old_up)), list(dict.fromkeys(n for _, n in new_up))
+    new_set = set(new_names)
+    for r in ours:
+        if r[0] == "+" and r[1] not in new_set and r[1] in old_names and not r[1].endswith("_separator"):
+            if r[1] in keep:
+                report["modlist"].append("removed from GAMMA's list, kept (keep_mods): " + r[1])
+                continue
+            r[0] = "-"
+            report["modlist"].append("removed from GAMMA's list, turned off: " + r[1])
+            report["_off"].append(r[1])
+    # the mods that moved: everything outside the longest run that kept its order
+    have = {n for _, n in ours}
+    pos = {n: i for i, n in enumerate(new_names)}
+    seq = [n for n in old_names if n in pos and n in have]
+    tails, tail_at, prev = [], [], {}
+    for n in seq:
+        k = bisect.bisect_left(tails, pos[n])
+        prev[n] = tail_at[k - 1] if k else None
+        tails[k:k + 1] = [pos[n]]
+        tail_at[k:k + 1] = [n]
+    stay, n = set(), tail_at[-1] if tail_at else None
+    while n is not None:
+        stay.add(n)
+        n = prev[n]
+    moved = []
+    for n in sorted((n for n in seq if n not in stay), key=pos.get):
+        at = next(i for i, r in enumerate(ours) if r[1] == n)
+        row = ours.pop(at)
+        names = {r[1]: i for i, r in reversed(list(enumerate(ours)))}
+        to = next((names[x] + 1 for x in reversed(new_names[:pos[n]]) if x in names), 0)
+        ours.insert(to, row)
+        if to != at and not n.endswith("_separator"):
+            moved.append(n)
+            report["modlist"].append("moved %s (now %s priority)" % (n, "higher" if to < at else "lower"))
+    return moved
+
+
+def first_update_base():
+    """The GAMMA commit of this standalone's first update, from its git log (None if it was never updated)."""
+    subjects = git("log", "--reverse", "--format=%s", cwd=ROOT).stdout.decode("utf-8", "replace").splitlines()
+    for x in subjects:
+        m = re.match(r"GAMMA update \S+ ([0-9a-f]{7,40}) -> ", x)
+        if m:
+            r = git("rev-parse", "--verify", "-q", m.group(1) + "^{commit}", check=False)
+            return r.stdout.decode().strip() if r.returncode == 0 else None
+    return None
+
+
+def newer_on_moddb(ours, makers):
+    """Mods this tool installed from ModDB whose file there has been replaced since (GAMMA's launcher checks this too)."""
+    pend, out = read_pending(), []
+    enabled = {n for s, n in ours if s == "+"}
+    for name, rec in read_moddb_files().items():
+        page = makers.get(name, ("", [], ""))[2]
+        if not rec.get("md5") or name not in enabled or name in pend or not page:
+            continue
+        try:
+            info = D.moddb_info(page)
+        except Exception as ex:  # ModDB down or asking for a browser check: not a reason to stop an update
+            print("(couldn't check ModDB for a newer %s: %s)" % (name, str(ex).splitlines()[0][:120]))
+            continue
+        if info.get("md5") and info["md5"].lower() != rec["md5"].lower():
+            out.append(name)
+    return out
 
 
 def read_manifest():
@@ -490,16 +620,20 @@ def run(root, apply=False, branch=None, to=None):
     if base != target and git("merge-base", "--is-ancestor", base, target, check=False).returncode:
         raise Fail("%s isn't newer than the current base %s. Going back isn't supported; use git revert in the standalone." % (target[:8], base[:8]))
     print("GAMMA %s: %s -> %s" % (branch, base[:8], target[:8]))
-    if base == target:
-        print("Already up to date.")
-        return
+    # versions before 1.0.1 didn't follow every kind of change to GAMMA's lists: go over them once, from the first update
+    lists_base = base
+    if not state.get("lists"):
+        first = first_update_base()
+        if first and git("merge-base", "--is-ancestor", first, base, check=False).returncode == 0:
+            lists_base = first
 
     global KEEP
     cfg = load_config()
     KEEP = set(cfg["keep_settings"])
     if apply:
         require_game_closed()
-        commit_settings()
+        if base != target:
+            commit_settings()
 
     old_t, new_t = tree(base), tree(target)
     changed = git("diff", "-z", "--name-status", "--no-renames", base, target, "--", "G.A.M.M.A").stdout.decode("utf-8").split("\0")
@@ -515,6 +649,12 @@ def run(root, apply=False, branch=None, to=None):
         old_up = read_modlist(fetch_blob(base, ML, old_t[ML]).decode("utf-8", "replace"))
         new_up = read_modlist(fetch_blob(target, ML, new_t[ML]).decode("utf-8", "replace"))
         ours = merge_modlist(ours, old_up, new_up, report)
+    lists_t = old_t if lists_base == base else tree(lists_base)
+    moved = []
+    if ML in lists_t and ML in new_t and lists_t[ML] != new_t[ML]:
+        moved = follow_list(ours, read_modlist(fetch_blob(lists_base, ML, lists_t[ML]).decode("utf-8", "replace")),
+                            read_modlist(fetch_blob(target, ML, new_t[ML]).decode("utf-8", "replace")),
+                            set(cfg["keep_mods"]), report)
     prio = {n: i for i, (s, n) in enumerate(ours)}
     enabled = {n for s, n in ours if s == "+"}
     prio[BASE_LAYER] = 10 ** 9
@@ -525,10 +665,40 @@ def run(root, apply=False, branch=None, to=None):
         makers = maker_entries(fetch_blob(target, MAKER, new_t[MAKER]).decode("utf-8", "replace"), [n for _, n in ours])
     new_pending = {}
     for name in report["_on"]:
-        if name not in repo_mods and name not in installed_mods:
+        # many mods are on ModDB with a few files replaced by GAMMA's repo: those need the download too
+        if (name not in repo_mods or name in makers) and name not in installed_mods:
             page = makers.get(name, ("", [], ""))
             new_pending[name] = page[2] or page[0]
             report["moddb"].append("%s: %s" % (name, page[2] or page[0] or "not in GAMMA's download list"))
+
+    def reinstall(name, why):
+        """List a ModDB mod to download and install again."""
+        if name not in new_pending and name in makers and name in enabled:
+            new_pending[name] = makers[name][2] or makers[name][0]
+            report["moddb"].append("%s: %s (%s)" % (name, new_pending[name], why))
+
+    # same mod, but GAMMA changed its download or which folders to install
+    if MAKER in lists_t and MAKER in new_t and lists_t[MAKER] != new_t[MAKER]:
+        before = maker_entries(fetch_blob(lists_base, MAKER, lists_t[MAKER]).decode("utf-8", "replace"), [n for _, n in ours])
+        for name, entry in makers.items():
+            if name in before and before[name][:2] != entry[:2]:
+                reinstall(name, "GAMMA changed how it is installed")
+    for name in newer_on_moddb(ours, makers):
+        reinstall(name, "newer file on ModDB")
+    if not state.get("lists") and (new_pending or report["_off"]):
+        # older versions didn't record what a ModDB mod shipped, so files other mods covered may be missing: do those again
+        known = read_moddb_files()
+        for x in git("log", "--format=%s", cwd=ROOT).stdout.decode("utf-8", "replace").splitlines():
+            m = re.match(r"Install (.+) \([^()]*\)$", x)
+            if m and m.group(1) not in known:
+                reinstall(m.group(1), "so files other mods covered are put in place")
+    shipped = {n: set(r.get("files", ())) for n, r in read_moddb_files().items() if n in enabled}
+
+    def uncovered(key, owner):
+        """A file changed hands: ModDB mods that also ship it and now rank above its new owner must be installed again."""
+        for n, files in shipped.items():
+            if key in files and n != owner and prio.get(n, 10 ** 8) < prio.get(owner, 10 ** 9 + 1):
+                reinstall(n, "a file of it is no longer covered by another mod")
     # a mod GAMMA turned on that ships in its repo: install all its files, not only the changed ones
     seen = {p for _, p in changes}
     for name in report["_on"]:
@@ -624,6 +794,7 @@ def run(root, apply=False, branch=None, to=None):
                 writes.append((rel, None))
                 man.pop(rel.lower(), None)
                 report["deleted"].append(rel + ("" if layer == BASE_LAYER else "  [if a ModDB mod also had this file, reinstall it]"))
+            uncovered(rel.lower(), man.get(rel.lower(), [None, None])[1])
             continue
         new = fetch_blob(target, p, new_t[p])
         if not exists:
@@ -682,13 +853,52 @@ def run(root, apply=False, branch=None, to=None):
                 if os.path.exists(lp(os.path.join(ROOT, rel))):
                     moves.append((rel, os.path.join(junk, name, rel)))
                     report["turned_off"].append("%s (moved to %s; if a ModDB mod also had it, reinstall that mod)" % (rel, cfg["junk_dir"]))
+            uncovered(key, m)
+
+    # mods GAMMA moved: a file now belongs to the highest mod that ships it
+    if moved:
+        ships = {}
+        for p in new_t:
+            parts = p.split("/", 3)
+            if len(parts) == 4 and parts[1] == "modpack_addons" and parts[2] in enabled:
+                ships.setdefault(parts[3].replace("/", BS).lower(), []).append((prio.get(parts[2], 10 ** 8), parts[2], p))
+        edits = user_edits()
+        for key, (rel, owner) in list(man.items()):
+            if key in vmap or key.replace(BS, "/") in (MCM_REL, USER_LTX_REL):
+                continue
+            if owner not in moved and not any(m in moved for _, m, _ in ships.get(key, ())):
+                continue
+            best = min(ships.get(key, [(10 ** 9, None, None)]))
+            if best[1] and best[1] != owner and best[0] < prio.get(owner, 10 ** 8):
+                if edit_base(edits, rel)[0]:
+                    report["kept"].append("%s (now comes from %s, but you changed it)" % (rel, best[1]))
+                    continue
+                writes.append((rel, fetch_blob(target, best[2], new_t[best[2]])))
+                man[key] = [rel, best[1]]
+                report["restored"].append("%s (now from %s)" % (rel, best[1]))
+            uncovered(key, man[key][1])
 
     # files of variant sets: write to every copy that holds the stock version
     expanded = []
     for rel, data in writes:
         v = vmap.get(rel.lower()) if not rel.startswith("@conflict@") else None
         expanded += [(c, data) for c in v[1]] if v else [(rel, data)]
-    writes = expanded
+
+    def same(rel, data):
+        """Already on disk (line endings aside): nothing to write."""
+        p = lp(os.path.join(ROOT, rel))
+        if data is None or rel.startswith("@conflict@") or not os.path.isfile(p):
+            return False
+        with open(p, "rb") as f:
+            return norm(rel, f.read()) == norm(rel, data)
+    writes = [(rel, data) for rel, data in expanded if not same(rel, data)]
+
+    if base == target and not any(report.values()):
+        print("Already up to date.")
+        if apply:
+            state["lists"] = 1
+            write_text(STATE, json.dumps(state, indent=2))
+        return
 
     # 3. report
     lines = ["# GAMMA update %s %s -> %s (%s)" % (branch, base[:8], target[:8], "applied" if apply else "dry run"), ""]
@@ -747,11 +957,18 @@ def run(root, apply=False, branch=None, to=None):
         for n in report["_off"]:
             pend.pop(n, None)
         write_pending(pend)
-    state.update(base=target, branch=branch, updated=stamp)
+    state.update(base=target, branch=branch, updated=stamp, lists=1)
     write_text(STATE, json.dumps(state, indent=2))
     # Stage only what this update touched: tracked files, plus new files it wrote. Never "add -A":
     # the standalone holds untracked files (Wearable Devices, ammo check) that must stay out of git.
-    git("add", "-u", cwd=ROOT)
+    if base != target:
+        git("add", "-u", cwd=ROOT)
+    gone = {r.replace(BS, "/") for r, d in writes if d is None} | {r.replace(BS, "/") for r, _ in moves}
+    touched = [r.replace(BS, "/") for r, _ in writes if not r.startswith("@conflict@")] + sorted(gone)
+    for i in range(0, len(touched) if base == target else 0, 200):
+        out = git("ls-files", "-z", "--", *touched[i:i + 200], cwd=ROOT).stdout.decode("utf-8")
+        if out:
+            git("add", "-u", "--", *[x for x in out.split("\0") if x], cwd=ROOT)
     new_files = [r.replace(BS, "/") for r, d in writes if d is not None and not r.startswith("@conflict@")]
     for i in range(0, len(new_files), 200):
         out = git("ls-files", "-z", "--others", "--exclude-standard", "--", *new_files[i:i + 200], cwd=ROOT).stdout

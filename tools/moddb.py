@@ -22,7 +22,7 @@ import zipfile
 
 from tools import download as D
 from tools import update as U
-from tools.common import Fail, copy_file, howto, remove_file, require_game_closed, rmtree
+from tools.common import Fail, copy_file, howto, remove_file, require_game_closed, rmtree, write_bytes
 
 DEPLOY = ("gamedata", "bin", "appdata", "db")
 
@@ -147,7 +147,18 @@ def install(root, archive, mod=None):
     vmap = U.read_variants()
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M")
     bk = os.path.join(U.UPD, "backup", "moddb_%s" % stamp)
-    written, kept, skipped = [], [], []
+    written, kept, skipped, merged, clash, stale = [], [], [], [], [], []
+    enabled = {n for s, n in ours if s == "+"}
+    edits = U.user_edits()
+    with open(U.STATE, encoding="utf-8") as f:
+        base = json.load(f)["base"]
+    tree = U.tree(base)
+    clash_dir = os.path.join(U.UPD, "conflicts", "moddb_%s" % stamp)
+
+    def backup(rel, folder=None):
+        b = os.path.join(folder or bk, rel)
+        os.makedirs(os.path.dirname(U.lp(b)), exist_ok=True)
+        copy_file(U.lp(os.path.join(root, rel)), U.lp(b))
     # unpack next to the game (same drive, where the space is), not in the Windows temp folder
     os.makedirs(U.UPD, exist_ok=True)
     tmp = U.lp(tempfile.mkdtemp(prefix="unpack-", dir=U.UPD))  # long-path form: some mods nest deeply
@@ -161,6 +172,16 @@ def install(root, archive, mod=None):
                     rel = os.path.relpath(os.path.join(d, f), src)
                     if rel.split(os.sep)[0].lower() in DEPLOY:
                         files[rel.lower()] = (rel, os.path.join(d, f))
+        # GAMMA's repo replaces some files of this mod: those win, as with GAMMA's installer
+        for p in tree:
+            parts = p.split("/", 3)
+            if len(parts) == 4 and parts[1] == "modpack_addons" and parts[2] == name \
+                    and parts[3].split("/")[0].lower() in DEPLOY and files:
+                rel = parts[3].replace("/", os.sep)
+                path = os.path.join(tmp, "@gamma", rel)
+                os.makedirs(os.path.dirname(U.lp(path)), exist_ok=True)
+                write_bytes(U.lp(path), U.fetch_blob(base, p, tree[p]))
+                files[rel.lower()] = (rel, path)
         if not files:
             raise Fail("Nothing to install: the chosen folders hold no gamedata files.")
         for key, (rel, src) in sorted(files.items()):
@@ -173,23 +194,82 @@ def install(root, archive, mod=None):
                 continue
             dst = os.path.join(root, rel)
             if os.path.exists(U.lp(dst)):
-                b = os.path.join(bk, rel)
-                os.makedirs(os.path.dirname(U.lp(b)), exist_ok=True)
-                copy_file(U.lp(dst), U.lp(b))
+                backup(rel)
+                edited, before = U.edit_base(edits, rel)
+                if edited:  # the user changed this file: put the change into the new version
+                    with open(U.lp(src), "rb") as f:
+                        new = f.read()
+                    with open(U.lp(dst), "rb") as f:
+                        mine = f.read()
+                    out = U.merge3(rel, mine, before, new) if before is not None and U.is_text(rel, mine) else None
+                    man[key] = [man.get(key, [rel])[0], name]
+                    written.append(rel)
+                    if out is not None:
+                        write_bytes(U.lp(dst), out)
+                        merged.append(rel)
+                        continue
+                    backup(rel, clash_dir)
+                    clash.append(rel)
             os.makedirs(os.path.dirname(U.lp(dst)), exist_ok=True)
             copy_file(U.lp(src), U.lp(dst))
             man[key] = [man.get(key, [rel])[0], name]
+            if rel in clash:
+                continue
             written.append(rel)
     finally:
         try:
             rmtree(U.lp(tmp))
         except OSError:
             pass
+    # files of the version installed before that this one no longer has: the next mod's copy, or gone
+    low = {}
+    for p in tree:
+        parts = p.split("/", 3)
+        if len(parts) == 4 and parts[1] == "modpack_addons" and parts[2] in enabled and parts[2] != name:
+            low.setdefault(parts[3].lower(), []).append((prio.get(parts[2], 10 ** 8), parts[2], p))
+        elif len(parts) > 2 and parts[1] == "modpack_patches":
+            low.setdefault(p.split("/", 2)[2].lower(), []).append((10 ** 9, U.BASE_LAYER, p))
+    shipped = U.read_moddb_files()
+    pend = U.read_pending()
+    again = set()
+    for key, (rel, owner) in list(man.items()):
+        if owner != name or key in files or key in vmap:
+            continue
+        nxt = min(low.get(key.replace("\\", "/"), [(10 ** 9 + 1, None, None)]))
+        data = U.fetch_blob(base, nxt[2], tree[nxt[2]]) if nxt[2] else None
+        dst = os.path.join(root, rel)
+        if os.path.exists(U.lp(dst)):
+            backup(rel)
+            if U.edit_base(edits, rel)[0]:
+                backup(rel, clash_dir)
+                clash.append(rel)
+        if data is not None:
+            os.makedirs(os.path.dirname(U.lp(dst)), exist_ok=True)
+            write_bytes(U.lp(dst), data)
+            man[key] = [rel, nxt[1]]
+        else:
+            if os.path.exists(U.lp(dst)):
+                remove_file(U.lp(dst))
+            man.pop(key)
+        stale.append("%s (%s)" % (rel, "now from " + nxt[1] if data is not None else "removed"))
+        written.append(rel)
+        again |= {n for n, r in shipped.items() if n != name and n in enabled and key in r.get("files", ())
+                  and prio.get(n, 10 ** 8) < nxt[0]}
+    for n in again - set(pend):
+        pend[n] = _setup(root)[1].get(n, ("", [], ""))[2]
+        print("%s has files this mod used to cover: install it again (it's on the ModDB list now)." % n)
+    pend.pop(name, None)
+    shipped[name] = {"md5": D._md5(archive), "files": sorted(files)}
+    U.write_moddb_files(shipped)
     U.write_manifest(man)
-    for title, rows in (("Kept (higher-priority mod)", kept), ("Skipped", skipped)):
+    if stale and len(stale) > 40:
+        stale = stale[:40] + ["... %d more" % (len(stale) - 40)]
+    for title, rows in (("Kept (higher-priority mod)", kept), ("Skipped", skipped), ("Merged with your edits", merged),
+                        ("CLASH: the mod's new version is in place, yours is saved in %s" % clash_dir, clash),
+                        ("Old files this version no longer has", stale)):
         if rows:
             print("%s:\n  %s" % (title, "\n  ".join(rows)))
-    print("Installed %d files." % len(written))
+    print("Installed %d files." % len([w for w in written if man.get(w.lower(), [0, 0])[1] == name]))
     # git: only the files written (tracked text files; binaries are ignored by .gitignore)
     paths = [w.replace("\\", "/") for w in written]
     for i in range(0, len(paths), 200):
@@ -203,9 +283,7 @@ def install(root, archive, mod=None):
     if U.git("diff", "--cached", "--quiet", cwd=root, check=False).returncode:
         U.git("commit", "-q", "--no-verify", "-m", "Install %s (%s)" % (name, os.path.basename(archive)), cwd=root)
         print("committed:", U.git("log", "--oneline", "-1", cwd=root).stdout.decode().strip())
-    pend = U.read_pending()
-    if pend.pop(name, None) is not None:
-        U.write_pending(pend)
+    U.write_pending(pend)
     print("Start a new game, close it, then %s" % howto("check-log", "press Check game log."))
 
 

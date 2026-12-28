@@ -108,8 +108,11 @@ def _safe_name(name):
     return name or "download"
 
 
-def download(url, page_url, folder, progress=print):
-    """Download one mod archive into folder; returns its path. Checks the MD5 when ModDB gives one."""
+def download(url, page_url, folder, progress=print, _bad=None):
+    """Download one mod archive into folder; returns its path. Checks the MD5 when ModDB gives one.
+
+    A damaged download is fetched once more through a fresh link (_bad: the MD5 the first try gave).
+    """
     os.makedirs(folder, exist_ok=True)
     info = {}
     if "moddb.com" in url:
@@ -157,7 +160,14 @@ def download(url, page_url, folder, progress=print):
         got = _md5(tmp)
         if got != info["md5"].lower():
             remove_file(lp(tmp))
-            raise Fail("The downloaded %s is damaged (MD5 %s, ModDB says %s). Try again." % (name, got, info["md5"]))
+            if _bad is None:
+                progress("  MD5 doesn't match (got %s, ModDB says %s): downloading once more" % (got, info["md5"]))
+                return download(url, page_url, folder, progress, got)
+            if got == _bad:
+                raise Fail("%s doesn't match the MD5 on its ModDB page (got %s twice, the page says %s). The page is "
+                           "probably being updated: try again later. Nothing was installed." % (name, got, info["md5"]))
+            raise Fail("The downloaded %s is damaged (MD5 %s, ModDB says %s). Try again. Nothing was installed." %
+                       (name, got, info["md5"]))
         progress("  MD5 checked: OK")
     if os.path.exists(dst):
         remove_file(lp(dst))

@@ -39,7 +39,7 @@ from tools.common import MIN_GIT, Fail, find_git, git, inside, prepare_git_env, 
 from tools.common import git_version as git_version_tuple  # noqa: E402
 
 APP = "GAMMA Standalone"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 DATA = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "GammaStandalone")
 SETTINGS = os.path.join(DATA, "settings.json")
 LOG_DIR = os.path.join(DATA, "logs")
@@ -706,7 +706,7 @@ class App:
             self.progress.stop()
             self.progress.pack_forget()
             self.busy_lbl.pack_forget()
-            self.btn_apply.configure(state="normal" if self.last_check and self.last_check["available"] else "disabled")
+            self.sync_apply()
 
     def task(self, title, fn, done=None, risky=False):
         """Run fn() in a thread; printed output goes to the Details box and the app log."""
@@ -928,6 +928,12 @@ class App:
             self._refresh()
         except Exception:
             LOG.write("refresh failed:\n" + traceback.format_exc())
+        self.sync_apply()
+
+    def sync_apply(self):
+        """Install update is on only when the last check found an update and nothing is running."""
+        on = not self.busy and bool(self.last_check and self.last_check["available"])
+        self.btn_apply.configure(state="normal" if on else "disabled")
 
     def _refresh(self):
         f = self.folder
@@ -1066,7 +1072,7 @@ class App:
             lines.append("\u26a0 %d of your edited files clash with GAMMA's changes: yours are kept, GAMMA's are saved "
                          "next to them in _updater\\conflicts." % lc["counts"]["conflict"])
         if lc["counts"].get("moddb"):
-            lines.append("%d new ModDB mod(s) to download after installing." % lc["counts"]["moddb"])
+            lines.append("%d ModDB mod(s) to download after installing." % lc["counts"]["moddb"])
         lines.append("Press Install update to apply it. Every changed file is backed up first.")
         self.summary.configure(text="\n".join(lines), fg=INK)
         if lc.get("report"):
@@ -1138,7 +1144,7 @@ class App:
         """Download and install one waiting ModDB mod (or all of them), like GAMMA's launcher."""
         if not self.need_folder() or not self.need_closed():
             return
-        if not self.need_space(5, "Downloading and unpacking mods"):
+        if not self.need_space(8, "Downloading and unpacking mods"):
             return
         what = name or "the waiting ModDB mods"
         self.summary.configure(text="Downloading %s\u2026" % what, fg=MUTED)
